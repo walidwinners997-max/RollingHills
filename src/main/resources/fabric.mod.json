@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "rollinghills",
+  "version": "${version}",
+  "name": "Rolling Hills",
+  "description": "Smooth pixelated terrain slopes with downhill sliding physics.",
+  "authors": ["Lembanss"],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.lembanss.rollinghills.RollingHillsClient"
+    ],
+    "modmenu": [
+      "com.lembanss.rollinghills.config.RollingHillsModMenu"
+    ]
+  },
+  "mixins": [
+    "rollinghills.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
