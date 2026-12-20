@@ -1,6 +1,6 @@
 buildscript {
     repositories {
-        maven { url = 'https://' + 'maven.fabricmc.net/' }
+        maven { url = ['https:/', 'maven' + '.fabricmc.net'].join('/') + '/' }
         mavenCentral()
     }
     dependencies {
@@ -19,7 +19,7 @@ base {
 }
 
 repositories {
-    maven { url = ['https:/', 'modrinth.com', 'maven'].join('/') }
+    maven { url = ['https:/', 'api' + '.modrinth.com', 'maven'].join('/') }
 }
 
 dependencies {
