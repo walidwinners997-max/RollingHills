@@ -12,30 +12,33 @@ public class RollingHillsConfig {
     public static RollingHillsConfig INSTANCE = load();
 
     public enum SlopeStyle {
-        SMOOTH_RAMP,
+        CONTINUOUS_HILL,
         STEPPED_VOXEL
     }
 
     // 1. Terrain Slopes
     public boolean enabled = true;
-    public SlopeStyle slopeStyle = SlopeStyle.SMOOTH_RAMP;
-    public int viewRadiusBlocks = 40;
+    public SlopeStyle slopeStyle = SlopeStyle.CONTINUOUS_HILL;
+    public int viewRadiusBlocks = 42;
     public boolean includeGrassAndDirt = true;
     public boolean includeSandAndGravel = true;
     public boolean includeSnowAndIce = true;
     public boolean includeStoneAndMountain = true;
-    public boolean cornerBlending = true;
 
-    // 2. Sliding & Movement Physics
+    // 2. Climb & Sliding Physics
+    public boolean smoothWalkUp = true;
+    public float climbSpeed = 1.00f;
+    public boolean climbHungerDrain = true;
     public boolean enableSliding = true;
     public boolean autoSlideSteep = true;
-    public float slideSpeed = 1.15f;
-    public float snowSpeedBoost = 1.45f;
-    public boolean smoothWalkUp = true;
+    public float slideSpeed = 1.20f;
+    public float snowSpeedBoost = 1.50f;
 
-    // 3. Particles & Sound Immersion
+    // 3. Animations & Immersion
+    public boolean enableAnimations = true;
+    public float animationIntensity = 1.00f;
+    public boolean enableFootprints = true;
     public boolean enableSlideParticles = true;
-    public float particleAmount = 1.00f;
     public float slideSoundVolume = 0.35f;
 
     public static RollingHillsConfig get() {
@@ -55,14 +58,17 @@ public class RollingHillsConfig {
         this.includeSandAndGravel = o.includeSandAndGravel;
         this.includeSnowAndIce = o.includeSnowAndIce;
         this.includeStoneAndMountain = o.includeStoneAndMountain;
-        this.cornerBlending = o.cornerBlending;
+        this.smoothWalkUp = o.smoothWalkUp;
+        this.climbSpeed = o.climbSpeed;
+        this.climbHungerDrain = o.climbHungerDrain;
         this.enableSliding = o.enableSliding;
         this.autoSlideSteep = o.autoSlideSteep;
         this.slideSpeed = o.slideSpeed;
         this.snowSpeedBoost = o.snowSpeedBoost;
-        this.smoothWalkUp = o.smoothWalkUp;
+        this.enableAnimations = o.enableAnimations;
+        this.animationIntensity = o.animationIntensity;
+        this.enableFootprints = o.enableFootprints;
         this.enableSlideParticles = o.enableSlideParticles;
-        this.particleAmount = o.particleAmount;
         this.slideSoundVolume = o.slideSoundVolume;
     }
 
@@ -73,7 +79,7 @@ public class RollingHillsConfig {
                 String json = Files.readString(file.toPath(), StandardCharsets.UTF_8);
                 RollingHillsConfig cfg = GSON.fromJson(json, RollingHillsConfig.class);
                 if (cfg != null) {
-                    if (cfg.slopeStyle == null) cfg.slopeStyle = SlopeStyle.SMOOTH_RAMP;
+                    if (cfg.slopeStyle == null) cfg.slopeStyle = SlopeStyle.CONTINUOUS_HILL;
                     return cfg;
                 }
             }
