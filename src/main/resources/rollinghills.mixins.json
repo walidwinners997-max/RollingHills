@@ -3,7 +3,8 @@
   "package": "com.lembanss.rollinghills.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "ClientWorldMixin"
+    "ClientWorldMixin",
+    "CameraMixin"
   ],
   "injectors": {
     "defaultRequire": 1
