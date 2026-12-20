@@ -141,7 +141,6 @@ public class RollingHillsClient implements ClientModInitializer {
 
         boolean onSlope = SLOPED_BLOCKS.contains(groundPos.asLong()) || SLOPED_BLOCKS.contains(feetPos.asLong());
 
-        // 1. Smooth Walk-Up Hills (Auto-step 1.05m when on sloped terrain so walking up hills needs zero jumping)
         if (cfg.smoothWalkUp && onSlope && player.isOnGround() && !player.isSneaking()) {
             Vec3d vel = player.getVelocity();
             if (vel.horizontalLengthSquared() > 0.001) {
@@ -152,7 +151,6 @@ public class RollingHillsClient implements ClientModInitializer {
             }
         }
 
-        // 2. Downhill Slope Sliding (When sneaking/crouching or auto-sliding downhill on a slope)
         if (!cfg.enableSliding || !player.isOnGround()) return;
 
         int bestDx = 0, bestDz = 0;
@@ -328,7 +326,8 @@ public class RollingHillsClient implements ClientModInitializer {
         MUT_POS.set(bx, by + 1, bz);
         int sky = world.getLightLevel(LightType.SKY, MUT_POS);
         int blk = world.getLightLevel(LightType.BLOCK, MUT_POS);
-        float light = Math.max(0.22f, Math.max((sky / 15.0f) * world.getSkyBrightness(1.0f), blk / 15.0f));
+        float skyBright = client.world != null ? client.world.getSkyBrightness(1.0f) : 1.0f;
+        float light = Math.max(0.22f, Math.max((sky / 15.0f) * skyBright, blk / 15.0f));
 
         float r = light, g = light, b = light;
         if (!hasSnowLayer && (ground.isOf(Blocks.GRASS_BLOCK) || ground.isOf(Blocks.MOSS_BLOCK))) {
