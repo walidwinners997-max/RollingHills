@@ -16,6 +16,7 @@ import net.minecraft.client.render.*;
 import net.minecraft.client.texture.Sprite;
 import net.minecraft.client.texture.SpriteAtlasTexture;
 import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.entity.EntityPose;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.particle.BlockStateParticleEffect;
 import net.minecraft.particle.ParticleTypes;
@@ -35,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class RollingHillsClient implements ClientModInitializer {
 
-    private static final int MAX_SLOPES = 160000;
+    private static final int MAX_SLOPES = 180000;
     private static final float[] S_X0 = new float[MAX_SLOPES];
     private static final float[] S_Y0 = new float[MAX_SLOPES];
     private static final float[] S_Z0 = new float[MAX_SLOPES];
@@ -70,9 +71,23 @@ public class RollingHillsClient implements ClientModInitializer {
     private static long lastConfigHash = 0L;
     private static volatile boolean dirtyFlag = true;
 
+    private static float targetCamYOffset = 0.0f;
+    private static float smoothCamYOffset = 0.0f;
+    private static float targetCamPitchOffset = 0.0f;
+    private static float smoothCamPitchOffset = 0.0f;
+    private static double prevFootX = 0.0, prevFootZ = 0.0;
+
     private static final BlockPos.Mutable MUT_POS = new BlockPos.Mutable();
     public static void markDirty() {
         dirtyFlag = true;
+    }
+
+    public static float getSmoothCameraYOffset() {
+        return smoothCamYOffset;
+    }
+
+    public static float getSmoothCameraPitchOffset() {
+        return smoothCamPitchOffset;
     }
 
     public static void onBlockChanged(BlockPos pos) {
@@ -101,6 +116,10 @@ public class RollingHillsClient implements ClientModInitializer {
             slopeCount = 0;
             SLOPED_BLOCKS.clear();
             DIRTY_BLOCKS.clear();
+            targetCamYOffset = 0.0f;
+            smoothCamYOffset = 0.0f;
+            targetCamPitchOffset = 0.0f;
+            smoothCamPitchOffset = 0.0f;
             return;
         }
 
@@ -109,8 +128,11 @@ public class RollingHillsClient implements ClientModInitializer {
         }
 
         if (!client.isPaused()) {
-            updateSlopePhysicsAndSliding(client, cfg);
+            updateSlopePhysicsAndAnimations(client, cfg);
         }
+
+        smoothCamYOffset = MathHelper.lerp(0.32f, smoothCamYOffset, targetCamYOffset);
+        smoothCamPitchOffset = MathHelper.lerp(0.22f, smoothCamPitchOffset, targetCamPitchOffset);
 
         int px = MathHelper.floor(client.player.getX());
         int py = MathHelper.floor(client.player.getY());
@@ -131,105 +153,152 @@ public class RollingHillsClient implements ClientModInitializer {
         }
     }
 
-    private void updateSlopePhysicsAndSliding(MinecraftClient client, RollingHillsConfig cfg) {
+    private void updateSlopePhysicsAndAnimations(MinecraftClient client, RollingHillsConfig cfg) {
         PlayerEntity player = client.player;
         World world = client.world;
-        BlockPos feetPos = player.getBlockPos();
-        BlockPos groundPos = feetPos.down();
-        BlockState groundState = world.getBlockState(groundPos);
-        BlockState feetState = world.getBlockState(feetPos);
+        double px = player.getX();
+        double pz = player.getZ();
+        int bx = MathHelper.floor(px);
+        int bz = MathHelper.floor(pz);
+        int baseBy = MathHelper.floor(player.getY() - 0.2);
 
-        boolean onSlope = SLOPED_BLOCKS.contains(groundPos.asLong()) || SLOPED_BLOCKS.contains(feetPos.asLong());
+        int surfY = getSurfaceY(world, bx, baseBy, bz, cfg);
+        boolean isSliding = false;
+        boolean isClimbing = false;
+        float slopePitch = 0.0f;
 
-        if (cfg.smoothWalkUp && onSlope && player.isOnGround() && !player.isSneaking()) {
-            Vec3d vel = player.getVelocity();
-            if (vel.horizontalLengthSquared() > 0.001) {
-                BlockPos ahead = feetPos.offset(player.getHorizontalFacing());
-                if (!world.getBlockState(ahead).isAir() && world.getBlockState(ahead.up()).isAir() && world.getBlockState(ahead.up(2)).isAir()) {
-                    player.setVelocity(vel.x, Math.max(vel.y, 0.34), vel.z);
-                }
+        if (surfY != Integer.MIN_VALUE) {
+            // Exact continuous surface height at player's exact (px, pz) position
+            float fracX = (float) (px - bx);
+            float fracZ = (float) (pz - bz);
+            float hNW = getCornerHeight(world, bx, surfY, bz, cfg);
+            float hNE = getCornerHeight(world, bx + 1, surfY, bz, cfg);
+            float hSW = getCornerHeight(world, bx, surfY, bz + 1, cfg);
+            float hSE = getCornerHeight(world, bx + 1, surfY, bz + 1, cfg);
+            float exactSurfaceY = MathHelper.lerp(fracZ, MathHelper.lerp(fracX, hNW, hNE), MathHelper.lerp(fracX, hSW, hSE));
+
+            // Anti-clipping & smooth visual/physical ride over the sloped mesh
+            float diffY = exactSurfaceY - (float) player.getY();
+            if (diffY > 0.02f && diffY < 1.15f && player.isOnGround()) {
+                player.setPosition(px, exactSurfaceY, pz);
+                targetCamYOffset = 0.0f;
+            } else if (diffY >= -0.95f && diffY <= 0.02f) {
+                targetCamYOffset = diffY;
+            } else {
+                targetCamYOffset = 0.0f;
             }
-        }
 
-        if (!cfg.enableSliding || !player.isOnGround()) return;
-
-        int bestDx = 0, bestDz = 0;
-        int baseH = getSurfaceY(world, feetPos.getX(), feetPos.getY(), feetPos.getZ(), cfg);
-        if (baseH == Integer.MIN_VALUE) return;
-
-        int maxDrop = 0;
-        for (Direction dir : Direction.Type.HORIZONTAL) {
-            int nx = feetPos.getX() + dir.getOffsetX();
-            int nz = feetPos.getZ() + dir.getOffsetZ();
-            int nh = getSurfaceY(world, nx, baseH, nz, cfg);
-            if (nh != Integer.MIN_VALUE && (baseH - nh) >= 1) {
-                if ((baseH - nh) > maxDrop) {
-                    maxDrop = baseH - nh;
-                    bestDx = dir.getOffsetX();
-                    bestDz = dir.getOffsetZ();
-                }
-            }
-        }
-
-        boolean hasDownhill = (bestDx != 0 || bestDz != 0);
-        boolean wantsSlide = player.isSneaking() || (cfg.autoSlideSteep && hasDownhill && player.getVelocity().horizontalLengthSquared() > 0.018);
-
-        if (hasDownhill && wantsSlide) {
-            boolean isSnowOrIce = groundState.isOf(Blocks.SNOW_BLOCK) || groundState.isOf(Blocks.SNOW)
-                    || groundState.isOf(Blocks.ICE) || groundState.isOf(Blocks.PACKED_ICE) || groundState.isOf(Blocks.BLUE_ICE)
-                    || feetState.isOf(Blocks.SNOW);
-            boolean isSand = groundState.isOf(Blocks.SAND) || groundState.isOf(Blocks.RED_SAND) || groundState.isOf(Blocks.GRAVEL);
-
-            float matBoost = isSnowOrIce ? cfg.snowSpeedBoost : (isSand ? 1.22f : 1.0f);
-            double accel = 0.042 * cfg.slideSpeed * matBoost;
-
+            // Detect uphill vs downhill movement along the slope gradient
             Vec3d vel = player.getVelocity();
-            double nx = MathHelper.clamp(vel.x + bestDx * accel, -0.75, 0.75);
-            double nz = MathHelper.clamp(vel.z + bestDz * accel, -0.75, 0.75);
-            player.setVelocity(nx, Math.min(vel.y, -0.18), nz);
+            double hSpeedSq = vel.x * vel.x + vel.z * vel.z;
+            float gradX = ((hNE + hSE) - (hNW + hSW)) * 0.5f;
+            float gradZ = ((hSW + hSE) - (hNW + hNE)) * 0.5f;
+            float gradLen = MathHelper.sqrt(gradX * gradX + gradZ * gradZ);
 
-            if (cfg.enableSlideParticles) {
-                int pCount = Math.max(1, Math.round(3 * cfg.particleAmount));
-                for (int p = 0; p < pCount; p++) {
-                    double px = player.getX() + (world.random.nextDouble() - 0.5) * 0.65 - bestDx * 0.25;
-                    double py = player.getY() + 0.12 + world.random.nextDouble() * 0.25;
-                    double pz = player.getZ() + (world.random.nextDouble() - 0.5) * 0.65 - bestDz * 0.25;
-                    double vx = -bestDx * (0.06 + world.random.nextDouble() * 0.08) + (world.random.nextDouble() - 0.5) * 0.05;
-                    double vy = 0.08 + world.random.nextDouble() * 0.12;
-                    double vz = -bestDz * (0.06 + world.random.nextDouble() * 0.08) + (world.random.nextDouble() - 0.5) * 0.05;
+            if (gradLen > 0.08f && hSpeedSq > 0.0008) {
+                double hSpeed = Math.sqrt(hSpeedSq);
+                double moveDirX = vel.x / hSpeed;
+                double moveDirZ = vel.z / hSpeed;
+                double alignment = (moveDirX * (gradX / gradLen)) + (moveDirZ * (gradZ / gradLen));
 
-                    if (isSnowOrIce) {
-                        world.addParticle(ParticleTypes.SNOWFLAKE, px, py, pz, vx, vy, vz);
+                // 1. Uphill Climbing Physics, Animation & Speed-Based Hunger Drain
+                if (alignment > 0.25 && cfg.smoothWalkUp && player.isOnGround() && !player.isSneaking()) {
+                    isClimbing = true;
+                    float speedMult = MathHelper.clamp(cfg.climbSpeed, 0.5f, 2.0f);
+                    double targetSpeed = 0.14 * speedMult * (player.isSprinting() ? 1.28 : 1.0);
+                    player.setVelocity(moveDirX * targetSpeed, Math.max(vel.y, 0.22 * speedMult), moveDirZ * targetSpeed);
+
+                    // Uphill forward body/camera lean animation
+                    slopePitch = -7.5f * cfg.animationIntensity * (float) alignment * speedMult;
+
+                    // Hunger drain scales with climb speed!
+                    if (cfg.climbHungerDrain && !player.isCreative() && !player.isSpectator()) {
+                        float exhaustion = 0.018f * speedMult * speedMult;
+                        player.getHungerManager().addExhaustion(exhaustion);
+                    }
+                }
+
+                // 2. Downhill Smooth Descent & Sliding Physics + Animation
+                if (alignment < -0.20 && player.isOnGround()) {
+                    float downX = -gradX / gradLen;
+                    float downZ = -gradZ / gradLen;
+                    boolean wantsSlide = cfg.enableSliding && (player.isSneaking() || (cfg.autoSlideSteep && gradLen > 0.35f && hSpeed > 0.15));
+
+                    if (wantsSlide) {
+                        isSliding = true;
+                        BlockPos groundPos = new BlockPos(bx, surfY, bz);
+                        BlockState groundState = world.getBlockState(groundPos);
+                        BlockState aboveState = world.getBlockState(groundPos.up());
+                        boolean isSnowOrIce = groundState.isOf(Blocks.SNOW_BLOCK) || aboveState.isOf(Blocks.SNOW)
+                                || groundState.isOf(Blocks.ICE) || groundState.isOf(Blocks.PACKED_ICE) || groundState.isOf(Blocks.BLUE_ICE);
+                        boolean isSand = groundState.isOf(Blocks.SAND) || groundState.isOf(Blocks.RED_SAND) || groundState.isOf(Blocks.GRAVEL);
+
+                        float matBoost = isSnowOrIce ? cfg.snowSpeedBoost : (isSand ? 1.22f : 1.0f);
+                        double accel = 0.046 * cfg.slideSpeed * matBoost;
+                        double nx = MathHelper.clamp(vel.x + downX * accel, -0.82, 0.82);
+                        double nz = MathHelper.clamp(vel.z + downZ * accel, -0.82, 0.82);
+                        player.setVelocity(nx, Math.min(vel.y, -0.25), nz);
+
+                        // Sliding low-profile pose & backward lean animation
+                        player.setPose(EntityPose.SWIMMING);
+                        targetCamYOffset -= 0.42f * cfg.animationIntensity;
+                        slopePitch = 9.5f * cfg.animationIntensity;
+
+                        if (cfg.enableSlideParticles) {
+                            for (int p = 0; p < 3; p++) {
+                                double ppx = px + (world.random.nextDouble() - 0.5) * 0.65 - downX * 0.25;
+                                double ppy = exactSurfaceY + 0.10 + world.random.nextDouble() * 0.22;
+                                double ppz = pz + (world.random.nextDouble() - 0.5) * 0.65 - downZ * 0.25;
+                                double vx = -downX * (0.07 + world.random.nextDouble() * 0.08) + (world.random.nextDouble() - 0.5) * 0.05;
+                                double vy = 0.09 + world.random.nextDouble() * 0.12;
+                                double vz = -downZ * (0.07 + world.random.nextDouble() * 0.08) + (world.random.nextDouble() - 0.5) * 0.05;
+
+                                if (isSnowOrIce) {
+                                    world.addParticle(ParticleTypes.SNOWFLAKE, ppx, ppy, ppz, vx, vy, vz);
+                                } else {
+                                    world.addParticle(new BlockStateParticleEffect(ParticleTypes.FALLING_DUST, groundState), ppx, ppy, ppz, vx, vy, vz);
+                                }
+                            }
+                        }
+
+                        if (cfg.slideSoundVolume > 0.01f && world.getTime() % 4 == 0) {
+                            world.playSound(player, groundPos,
+                                    isSnowOrIce ? SoundEvents.BLOCK_SNOW_STEP : SoundEvents.BLOCK_GRASS_STEP,
+                                    SoundCategory.PLAYERS, cfg.slideSoundVolume, 0.75f + world.random.nextFloat() * 0.25f);
+                        }
                     } else {
-                        BlockState pState = groundState.isAir() ? Blocks.GRASS_BLOCK.getDefaultState() : groundState;
-                        world.addParticle(new BlockStateParticleEffect(ParticleTypes.FALLING_DUST, pState), px, py, pz, vx, vy, vz);
+                        // Gentle downhill descent without jumping/bouncing
+                        player.setVelocity(vel.x, Math.min(vel.y, -0.28), vel.z);
+                        slopePitch = 4.0f * cfg.animationIntensity;
                     }
                 }
             }
 
-            if (cfg.slideSoundVolume > 0.01f && world.getTime() % 4 == 0) {
-                world.playSound(player, feetPos,
-                        isSnowOrIce ? SoundEvents.BLOCK_SNOW_STEP : SoundEvents.BLOCK_GRASS_STEP,
-                        SoundCategory.PLAYERS,
-                        cfg.slideSoundVolume,
-                        0.75f + world.random.nextFloat() * 0.25f);
+            // 3. Footstep Prints & Dust on Hills
+            if (cfg.enableFootprints && player.isOnGround() && !isSliding) {
+                double stepDistSq = (px - prevFootX) * (px - prevFootX) + (pz - prevFootZ) * (pz - prevFootZ);
+                if (stepDistSq > 0.42) {
+                    prevFootX = px;
+                    prevFootZ = pz;
+                    BlockPos groundPos = new BlockPos(bx, surfY, bz);
+                    BlockState groundState = world.getBlockState(groundPos);
+                    BlockState aboveState = world.getBlockState(groundPos.up());
+                    boolean isSnow = groundState.isOf(Blocks.SNOW_BLOCK) || aboveState.isOf(Blocks.SNOW);
+                    if (isSnow) {
+                        world.addParticle(ParticleTypes.SNOWFLAKE, px, exactSurfaceY + 0.05, pz, 0.0, 0.03, 0.0);
+                    } else {
+                        world.addParticle(new BlockStateParticleEffect(ParticleTypes.FALLING_DUST, groundState), px, exactSurfaceY + 0.05, pz, 0.0, 0.02, 0.0);
+                    }
+                }
             }
+        } else {
+            targetCamYOffset = 0.0f;
         }
-    }
 
-    private static int getSurfaceY(World world, int x, int baseY, int z, RollingHillsConfig cfg) {
-        for (int dy = 1; dy >= -2; dy--) {
-            int y = baseY + dy;
-            MUT_POS.set(x, y, z);
-            BlockState st = world.getBlockState(MUT_POS);
-            if (!isSlopeEligible(st, cfg)) continue;
-            MUT_POS.set(x, y + 1, z);
-            BlockState above = world.getBlockState(MUT_POS);
-            if (above.isAir() || above.isOf(Blocks.SNOW) || above.isOf(Blocks.SHORT_GRASS) || above.isOf(Blocks.TALL_GRASS) || above.isOf(Blocks.PINK_PETALS)) {
-                return y;
-            }
+        targetCamPitchOffset = cfg.enableAnimations ? slopePitch : 0.0f;
+        if (!isSliding && !isClimbing && player.getPose() == EntityPose.SWIMMING && !player.isTouchingWater() && !player.isCrawling()) {
+            player.setPose(EntityPose.STANDING);
         }
-        return Integer.MIN_VALUE;
     }
     private void processDirtyBlocks(MinecraftClient client, RollingHillsConfig cfg) {
         Long[] changed = DIRTY_BLOCKS.toArray(new Long[0]);
@@ -290,10 +359,50 @@ public class RollingHillsClient implements ClientModInitializer {
                 for (int dy = 22; dy >= -22; dy--) {
                     int by = cy + dy;
                     buildBlockSlopes(client, world, bx, by, bz, cfg);
-                    if (slopeCount >= MAX_SLOPES - 8) return;
+                    if (slopeCount >= MAX_SLOPES - 10) return;
                 }
             }
         }
+    }
+
+    // Computes seamless averaged corner height across the 4 blocks meeting at vertex (vx, vz)
+    private static float getCornerHeight(World world, int vx, int baseBy, int vz, RollingHillsConfig cfg) {
+        float sum = 0.0f;
+        int valid = 0;
+        int maxH = baseBy;
+        int minH = baseBy;
+
+        for (int dx = -1; dx <= 0; dx++) {
+            for (int dz = -1; dz <= 0; dz++) {
+                int sy = getSurfaceY(world, vx + dx, baseBy, vz + dz, cfg);
+                if (sy != Integer.MIN_VALUE) {
+                    MUT_POS.set(vx + dx, sy + 1, vz + dz);
+                    float snowOff = world.getBlockState(MUT_POS).isOf(Blocks.SNOW) ? 0.125f : 0.0f;
+                    sum += (sy + 1.003f + snowOff);
+                    valid++;
+                    if (sy > maxH) maxH = sy;
+                    if (sy < minH) minH = sy;
+                }
+            }
+        }
+        // Only blend single-block elevation changes (<= 1 block step) so cliffs stay intact
+        if (valid == 0 || (maxH - minH) > 1) return baseBy + 1.003f;
+        return sum / valid;
+    }
+
+    private static int getSurfaceY(World world, int x, int baseY, int z, RollingHillsConfig cfg) {
+        for (int dy = 1; dy >= -1; dy--) {
+            int y = baseY + dy;
+            MUT_POS.set(x, y, z);
+            BlockState st = world.getBlockState(MUT_POS);
+            if (!isSlopeEligible(st, cfg)) continue;
+            MUT_POS.set(x, y + 1, z);
+            BlockState above = world.getBlockState(MUT_POS);
+            if (above.isAir() || above.isOf(Blocks.SNOW) || above.isOf(Blocks.SHORT_GRASS) || above.isOf(Blocks.TALL_GRASS) || above.isOf(Blocks.PINK_PETALS)) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
     }
 
     private static void buildBlockSlopes(MinecraftClient client, World world, int bx, int by, int bz, RollingHillsConfig cfg) {
@@ -308,16 +417,21 @@ public class RollingHillsClient implements ClientModInitializer {
             return;
         }
 
-        boolean upN = isValidStepUp(world, bx, by + 1, bz - 1, cfg);
-        boolean upS = isValidStepUp(world, bx, by + 1, bz + 1, cfg);
-        boolean upW = isValidStepUp(world, bx - 1, by + 1, bz, cfg);
-        boolean upE = isValidStepUp(world, bx + 1, by + 1, bz, cfg);
+        float baseY = by + (hasSnowLayer ? 1.128f : 1.003f);
+        float yNW = getCornerHeight(world, bx, by, bz, cfg);
+        float yNE = getCornerHeight(world, bx + 1, by, bz, cfg);
+        float ySW = getCornerHeight(world, bx, by, bz + 1, cfg);
+        float ySE = getCornerHeight(world, bx + 1, by, bz + 1, cfg);
 
-        if (!upN && !upS && !upW && !upE) return;
+        // Skip flat blocks that have no slope change
+        if (Math.abs(yNW - baseY) < 0.02f && Math.abs(yNE - baseY) < 0.02f && Math.abs(ySW - baseY) < 0.02f && Math.abs(ySE - baseY) < 0.02f) {
+            return;
+        }
 
         long key = BlockPos.asLong(bx, by, bz);
         SLOPED_BLOCKS.add(key);
 
+        // Exact texture & biome color matching vanilla block
         BlockState texState = hasSnowLayer ? Blocks.SNOW_BLOCK.getDefaultState() : ground;
         Sprite sprite = client.getBlockRenderManager().getModel(texState).getParticleSprite();
         float u0 = sprite.getMinU(), v0 = sprite.getMinV();
@@ -327,48 +441,45 @@ public class RollingHillsClient implements ClientModInitializer {
         int sky = world.getLightLevel(LightType.SKY, MUT_POS);
         int blk = world.getLightLevel(LightType.BLOCK, MUT_POS);
         float skyBright = client.world != null ? client.world.getSkyBrightness(1.0f) : 1.0f;
-        float light = Math.max(0.22f, Math.max((sky / 15.0f) * skyBright, blk / 15.0f));
+        float light = MathHelper.clamp(Math.max((sky / 15.0f) * skyBright, blk / 15.0f), 0.18f, 1.0f);
 
         float r = light, g = light, b = light;
         if (!hasSnowLayer && (ground.isOf(Blocks.GRASS_BLOCK) || ground.isOf(Blocks.MOSS_BLOCK))) {
             MUT_POS.set(bx, by, bz);
             int col = BiomeColors.getGrassColor(world, MUT_POS);
-            r *= ((col >> 16) & 0xFF) / 255.0f;
-            g *= ((col >> 8) & 0xFF) / 255.0f;
-            b *= (col & 0xFF) / 255.0f;
+            r = MathHelper.clamp(r * (((col >> 16) & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
+            g = MathHelper.clamp(g * (((col >> 8) & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
+            b = MathHelper.clamp(b * ((col & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
         }
 
-        float baseY = by + (hasSnowLayer ? 1.125f : 1.002f);
-        float topY = by + 2.002f;
-
         if (cfg.slopeStyle == SlopeStyle.STEPPED_VOXEL) {
-            float midY = (baseY + topY) * 0.5f;
-            if (upN) addQuad(bx, baseY, bz + 0.5f, bx + 1, baseY, bz + 0.5f, bx + 1, midY, bz + 0.5f, bx, midY, bz + 0.5f, u0, v0, u1, v1, r * 0.92f, g * 0.92f, b * 0.92f, key);
-            if (upN) addQuad(bx, midY, bz, bx + 1, midY, bz, bx + 1, midY, bz + 0.5f, bx, midY, bz + 0.5f, u0, v0, u1, v1, r, g, b, key);
-            if (upS) addQuad(bx, midY, bz + 0.5f, bx + 1, midY, bz + 0.5f, bx + 1, midY, bz + 1, bx, midY, bz + 1, u0, v0, u1, v1, r, g, b, key);
-            if (upW) addQuad(bx, midY, bz, bx + 0.5f, midY, bz, bx + 0.5f, midY, bz + 1, bx, midY, bz + 1, u0, v0, u1, v1, r, g, b, key);
-            if (upE) addQuad(bx + 0.5f, midY, bz, bx + 1, midY, bz, bx + 1, midY, bz + 1, bx + 0.5f, midY, bz + 1, u0, v0, u1, v1, r, g, b, key);
+            float avgY = (yNW + yNE + ySW + ySE) * 0.25f;
+            addQuad(bx, avgY, bz, bx, avgY, bz + 1, bx + 1, avgY, bz + 1, bx + 1, avgY, bz, u0, v0, u1, v1, r, g, b, key);
+            if (avgY > baseY) {
+                addQuad(bx, baseY, bz, bx, avgY, bz, bx + 1, avgY, bz, bx + 1, baseY, bz, u0, v0, u1, v1, r * 0.88f, g * 0.88f, b * 0.88f, key);
+                addQuad(bx, baseY, bz + 1, bx + 1, baseY, bz + 1, bx + 1, avgY, bz + 1, bx, avgY, bz + 1, u0, v0, u1, v1, r * 0.88f, g * 0.88f, b * 0.88f, key);
+                addQuad(bx, baseY, bz, bx, baseY, bz + 1, bx, avgY, bz + 1, bx, avgY, bz, u0, v0, u1, v1, r * 0.85f, g * 0.85f, b * 0.85f, key);
+                addQuad(bx + 1, baseY, bz, bx + 1, avgY, bz, bx + 1, avgY, bz + 1, bx + 1, baseY, bz + 1, u0, v0, u1, v1, r * 0.85f, g * 0.85f, b * 0.85f, key);
+            }
             return;
         }
 
-        float yNW = (upN || upW || (cfg.cornerBlending && isValidStepUp(world, bx - 1, by + 1, bz - 1, cfg))) ? topY : baseY;
-        float yNE = (upN || upE || (cfg.cornerBlending && isValidStepUp(world, bx + 1, by + 1, bz - 1, cfg))) ? topY : baseY;
-        float ySW = (upS || upW || (cfg.cornerBlending && isValidStepUp(world, bx - 1, by + 1, bz + 1, cfg))) ? topY : baseY;
-        float ySE = (upS || upE || (cfg.cornerBlending && isValidStepUp(world, bx + 1, by + 1, bz + 1, cfg))) ? topY : baseY;
+        // Continuous seamless top surface
+        addQuad(bx, yNW, bz, bx, ySW, bz + 1, bx + 1, ySE, bz + 1, bx + 1, yNE, bz, u0, v0, u1, v1, r, g, b, key);
 
-        addQuad(bx, yNW, bz, bx, ySW, bz + 1, bx + 1, ySE, bz + 1, bx + 1, yNE, bz, u0, v0, u1, v1, r * 0.96f, g * 0.96f, b * 0.96f, key);
-
-        if (yNW > baseY || yNE > baseY) {
-            addQuad(bx, baseY, bz, bx, yNW, bz, bx + 1, yNE, bz, bx + 1, baseY, bz, u0, v0, u1, v1, r * 0.82f, g * 0.82f, b * 0.82f, key);
+        // Sealed side skirts down to block top so there are ZERO gaps between blocks
+        float floorY = by + 0.99f;
+        if (yNW > floorY || yNE > floorY) {
+            addQuad(bx, floorY, bz, bx, yNW, bz, bx + 1, yNE, bz, bx + 1, floorY, bz, u0, v0, u1, v1, r * 0.90f, g * 0.90f, b * 0.90f, key);
         }
-        if (ySW > baseY || ySE > baseY) {
-            addQuad(bx, baseY, bz + 1, bx + 1, baseY, bz + 1, bx + 1, ySE, bz + 1, bx, ySW, bz + 1, u0, v0, u1, v1, r * 0.82f, g * 0.82f, b * 0.82f, key);
+        if (ySW > floorY || ySE > floorY) {
+            addQuad(bx, floorY, bz + 1, bx + 1, floorY, bz + 1, bx + 1, ySE, bz + 1, bx, ySW, bz + 1, u0, v0, u1, v1, r * 0.90f, g * 0.90f, b * 0.90f, key);
         }
-        if (yNW > baseY || ySW > baseY) {
-            addQuad(bx, baseY, bz, bx, baseY, bz + 1, bx, ySW, bz + 1, bx, yNW, bz, u0, v0, u1, v1, r * 0.78f, g * 0.78f, b * 0.78f, key);
+        if (yNW > floorY || ySW > floorY) {
+            addQuad(bx, floorY, bz, bx, floorY, bz + 1, bx, ySW, bz + 1, bx, yNW, bz, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
         }
-        if (yNE > baseY || ySE > baseY) {
-            addQuad(bx + 1, baseY, bz, bx + 1, yNE, bz, bx + 1, ySE, bz + 1, bx + 1, baseY, bz + 1, u0, v0, u1, v1, r * 0.78f, g * 0.78f, b * 0.78f, key);
+        if (yNE > floorY || ySE > floorY) {
+            addQuad(bx + 1, floorY, bz, bx + 1, yNE, bz, bx + 1, ySE, bz + 1, bx + 1, floorY, bz + 1, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
         }
     }
 
@@ -386,15 +497,6 @@ public class RollingHillsClient implements ClientModInitializer {
         S_U1[i] = u1; S_V1[i] = v1;
         S_R[i] = r; S_G[i] = g; S_B[i] = b;
         S_KEY[i] = key;
-    }
-
-    private static boolean isValidStepUp(World world, int x, int y, int z, RollingHillsConfig cfg) {
-        MUT_POS.set(x, y, z);
-        BlockState st = world.getBlockState(MUT_POS);
-        if (!isSlopeEligible(st, cfg)) return false;
-        MUT_POS.set(x, y + 1, z);
-        BlockState above = world.getBlockState(MUT_POS);
-        return above.isAir() || above.isOf(Blocks.SNOW) || above.isOf(Blocks.SHORT_GRASS) || above.isOf(Blocks.TALL_GRASS) || above.isOf(Blocks.PINK_PETALS);
     }
 
     private static boolean isSlopeEligible(BlockState st, RollingHillsConfig cfg) {
@@ -462,7 +564,6 @@ public class RollingHillsClient implements ClientModInitializer {
         h = (h ^ (cfg.includeSandAndGravel ? 1 : 0)) * 1099511628211L;
         h = (h ^ (cfg.includeSnowAndIce ? 1 : 0)) * 1099511628211L;
         h = (h ^ (cfg.includeStoneAndMountain ? 1 : 0)) * 1099511628211L;
-        h = (h ^ (cfg.cornerBlending ? 1 : 0)) * 1099511628211L;
         return h;
     }
 }
