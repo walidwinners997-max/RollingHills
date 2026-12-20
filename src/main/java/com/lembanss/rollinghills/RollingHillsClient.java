@@ -16,14 +16,14 @@ import net.minecraft.client.render.*;
 import net.minecraft.client.texture.Sprite;
 import net.minecraft.client.texture.SpriteAtlasTexture;
 import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.entity.EntityPose;
+import net.minecraft.entity.attribute.EntityAttributeInstance;
+import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.particle.BlockStateParticleEffect;
 import net.minecraft.particle.ParticleTypes;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvents;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.LightType;
@@ -31,6 +31,7 @@ import net.minecraft.world.World;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -61,7 +62,8 @@ public class RollingHillsClient implements ClientModInitializer {
     private static final long[] S_KEY = new long[MAX_SLOPES];
     private static int slopeCount = 0;
 
-    private static final Set<Long> DIRTY_BLOCKS = ConcurrentHashMap.newKeySet();
+    // Delayed dirty map so light engine finishes updating before rebuilding broken blocks (fixes black block bug!)
+    private static final Map<Long, Integer> PENDING_DIRTY = new ConcurrentHashMap<>();
     private static final Set<Long> SLOPED_BLOCKS = ConcurrentHashMap.newKeySet();
 
     private static int lastCenterX = Integer.MIN_VALUE;
@@ -93,9 +95,9 @@ public class RollingHillsClient implements ClientModInitializer {
     public static void onBlockChanged(BlockPos pos) {
         if (pos == null) return;
         for (int dx = -1; dx <= 1; dx++) {
-            for (int dy = -1; dy <= 1; dy++) {
+            for (int dy = -2; dy <= 1; dy++) {
                 for (int dz = -1; dz <= 1; dz++) {
-                    DIRTY_BLOCKS.add(pos.add(dx, dy, dz).asLong());
+                    PENDING_DIRTY.put(pos.add(dx, dy, dz).asLong(), 2);
                 }
             }
         }
@@ -115,24 +117,25 @@ public class RollingHillsClient implements ClientModInitializer {
         if (!cfg.enabled) {
             slopeCount = 0;
             SLOPED_BLOCKS.clear();
-            DIRTY_BLOCKS.clear();
+            PENDING_DIRTY.clear();
             targetCamYOffset = 0.0f;
             smoothCamYOffset = 0.0f;
             targetCamPitchOffset = 0.0f;
             smoothCamPitchOffset = 0.0f;
+            setPlayerStepHeight(client.player, 0.6f);
             return;
         }
 
-        if (!DIRTY_BLOCKS.isEmpty()) {
-            processDirtyBlocks(client, cfg);
+        if (!PENDING_DIRTY.isEmpty()) {
+            processPendingDirtyBlocks(client, cfg);
         }
 
         if (!client.isPaused()) {
             updateSlopePhysicsAndAnimations(client, cfg);
         }
 
-        smoothCamYOffset = MathHelper.lerp(0.32f, smoothCamYOffset, targetCamYOffset);
-        smoothCamPitchOffset = MathHelper.lerp(0.22f, smoothCamPitchOffset, targetCamPitchOffset);
+        smoothCamYOffset = MathHelper.lerp(0.28f, smoothCamYOffset, targetCamYOffset);
+        smoothCamPitchOffset = MathHelper.lerp(0.18f, smoothCamPitchOffset, targetCamPitchOffset);
 
         int px = MathHelper.floor(client.player.getX());
         int py = MathHelper.floor(client.player.getY());
@@ -153,6 +156,13 @@ public class RollingHillsClient implements ClientModInitializer {
         }
     }
 
+    private static void setPlayerStepHeight(PlayerEntity player, float step) {
+        EntityAttributeInstance attr = player.getAttributeInstance(EntityAttributes.GENERIC_STEP_HEIGHT);
+        if (attr != null && Math.abs(attr.getBaseValue() - step) > 0.01) {
+            attr.setBaseValue(step);
+        }
+    }
+
     private void updateSlopePhysicsAndAnimations(MinecraftClient client, RollingHillsConfig cfg) {
         PlayerEntity player = client.player;
         World world = client.world;
@@ -164,11 +174,18 @@ public class RollingHillsClient implements ClientModInitializer {
 
         int surfY = getSurfaceY(world, bx, baseBy, bz, cfg);
         boolean isSliding = false;
-        boolean isClimbing = false;
         float slopePitch = 0.0f;
 
         if (surfY != Integer.MIN_VALUE) {
-            // Exact continuous surface height at player's exact (px, pz) position
+            boolean nearSlope = SLOPED_BLOCKS.contains(BlockPos.asLong(bx, surfY, bz))
+                    || SLOPED_BLOCKS.contains(BlockPos.asLong(bx + 1, surfY, bz))
+                    || SLOPED_BLOCKS.contains(BlockPos.asLong(bx - 1, surfY, bz))
+                    || SLOPED_BLOCKS.contains(BlockPos.asLong(bx, surfY, bz + 1))
+                    || SLOPED_BLOCKS.contains(BlockPos.asLong(bx, surfY, bz - 1));
+
+            // Native Minecraft smooth step-up (zero jitter/glitches!)
+            setPlayerStepHeight(player, (cfg.smoothWalkUp && nearSlope) ? 1.05f : 0.6f);
+
             float fracX = (float) (px - bx);
             float fracZ = (float) (pz - bz);
             float hNW = getCornerHeight(world, bx, surfY, bz, cfg);
@@ -177,18 +194,9 @@ public class RollingHillsClient implements ClientModInitializer {
             float hSE = getCornerHeight(world, bx + 1, surfY, bz + 1, cfg);
             float exactSurfaceY = MathHelper.lerp(fracZ, MathHelper.lerp(fracX, hNW, hNE), MathHelper.lerp(fracX, hSW, hSE));
 
-            // Anti-clipping & smooth visual/physical ride over the sloped mesh
-            float diffY = exactSurfaceY - (float) player.getY();
-            if (diffY > 0.02f && diffY < 1.15f && player.isOnGround()) {
-                player.setPosition(px, exactSurfaceY, pz);
-                targetCamYOffset = 0.0f;
-            } else if (diffY >= -0.95f && diffY <= 0.02f) {
-                targetCamYOffset = diffY;
-            } else {
-                targetCamYOffset = 0.0f;
-            }
+            float visualHeightDiff = MathHelper.clamp(exactSurfaceY - (float) player.getY(), -0.35f, 0.75f);
+            targetCamYOffset = visualHeightDiff * 0.85f;
 
-            // Detect uphill vs downhill movement along the slope gradient
             Vec3d vel = player.getVelocity();
             double hSpeedSq = vel.x * vel.x + vel.z * vel.z;
             float gradX = ((hNE + hSE) - (hNW + hSW)) * 0.5f;
@@ -201,28 +209,28 @@ public class RollingHillsClient implements ClientModInitializer {
                 double moveDirZ = vel.z / hSpeed;
                 double alignment = (moveDirX * (gradX / gradLen)) + (moveDirZ * (gradZ / gradLen));
 
-                // 1. Uphill Climbing Physics, Animation & Speed-Based Hunger Drain
+                // 1. Uphill Climb Speed, Animation & Speed-Based Hunger Drain
                 if (alignment > 0.25 && cfg.smoothWalkUp && player.isOnGround() && !player.isSneaking()) {
-                    isClimbing = true;
                     float speedMult = MathHelper.clamp(cfg.climbSpeed, 0.5f, 2.0f);
-                    double targetSpeed = 0.14 * speedMult * (player.isSprinting() ? 1.28 : 1.0);
-                    player.setVelocity(moveDirX * targetSpeed, Math.max(vel.y, 0.22 * speedMult), moveDirZ * targetSpeed);
+                    if (Math.abs(speedMult - 1.0f) > 0.02f) {
+                        double boostedX = vel.x * MathHelper.lerp(0.35f, 1.0f, speedMult);
+                        double boostedZ = vel.z * MathHelper.lerp(0.35f, 1.0f, speedMult);
+                        player.setVelocity(MathHelper.clamp(boostedX, -0.45, 0.45), vel.y, MathHelper.clamp(boostedZ, -0.45, 0.45));
+                    }
 
-                    // Uphill forward body/camera lean animation
-                    slopePitch = -7.5f * cfg.animationIntensity * (float) alignment * speedMult;
+                    slopePitch = -6.5f * cfg.animationIntensity * (float) alignment * speedMult;
 
-                    // Hunger drain scales with climb speed!
                     if (cfg.climbHungerDrain && !player.isCreative() && !player.isSpectator()) {
                         float exhaustion = 0.018f * speedMult * speedMult;
                         player.getHungerManager().addExhaustion(exhaustion);
                     }
                 }
 
-                // 2. Downhill Smooth Descent & Sliding Physics + Animation
+                // 2. Downhill Smooth Descent & Sliding Physics + Smooth Camera Animation
                 if (alignment < -0.20 && player.isOnGround()) {
                     float downX = -gradX / gradLen;
                     float downZ = -gradZ / gradLen;
-                    boolean wantsSlide = cfg.enableSliding && (player.isSneaking() || (cfg.autoSlideSteep && gradLen > 0.35f && hSpeed > 0.15));
+                    boolean wantsSlide = cfg.enableSliding && (player.isSneaking() || (cfg.autoSlideSteep && gradLen > 0.35f && hSpeed > 0.16));
 
                     if (wantsSlide) {
                         isSliding = true;
@@ -234,20 +242,19 @@ public class RollingHillsClient implements ClientModInitializer {
                         boolean isSand = groundState.isOf(Blocks.SAND) || groundState.isOf(Blocks.RED_SAND) || groundState.isOf(Blocks.GRAVEL);
 
                         float matBoost = isSnowOrIce ? cfg.snowSpeedBoost : (isSand ? 1.22f : 1.0f);
-                        double accel = 0.046 * cfg.slideSpeed * matBoost;
-                        double nx = MathHelper.clamp(vel.x + downX * accel, -0.82, 0.82);
-                        double nz = MathHelper.clamp(vel.z + downZ * accel, -0.82, 0.82);
+                        double accel = 0.044 * cfg.slideSpeed * matBoost;
+                        double nx = MathHelper.clamp(vel.x + downX * accel, -0.80, 0.80);
+                        double nz = MathHelper.clamp(vel.z + downZ * accel, -0.80, 0.80);
                         player.setVelocity(nx, Math.min(vel.y, -0.25), nz);
 
-                        // Sliding low-profile pose & backward lean animation
-                        player.setPose(EntityPose.SWIMMING);
+                        // Clean glitch-free camera crouch & backward slide tilt
                         targetCamYOffset -= 0.42f * cfg.animationIntensity;
-                        slopePitch = 9.5f * cfg.animationIntensity;
+                        slopePitch = 8.5f * cfg.animationIntensity;
 
                         if (cfg.enableSlideParticles) {
                             for (int p = 0; p < 3; p++) {
                                 double ppx = px + (world.random.nextDouble() - 0.5) * 0.65 - downX * 0.25;
-                                double ppy = exactSurfaceY + 0.10 + world.random.nextDouble() * 0.22;
+                                double ppy = exactSurfaceY + 0.08 + world.random.nextDouble() * 0.22;
                                 double ppz = pz + (world.random.nextDouble() - 0.5) * 0.65 - downZ * 0.25;
                                 double vx = -downX * (0.07 + world.random.nextDouble() * 0.08) + (world.random.nextDouble() - 0.5) * 0.05;
                                 double vy = 0.09 + world.random.nextDouble() * 0.12;
@@ -267,9 +274,8 @@ public class RollingHillsClient implements ClientModInitializer {
                                     SoundCategory.PLAYERS, cfg.slideSoundVolume, 0.75f + world.random.nextFloat() * 0.25f);
                         }
                     } else {
-                        // Gentle downhill descent without jumping/bouncing
                         player.setVelocity(vel.x, Math.min(vel.y, -0.28), vel.z);
-                        slopePitch = 4.0f * cfg.animationIntensity;
+                        slopePitch = 3.5f * cfg.animationIntensity;
                     }
                 }
             }
@@ -292,24 +298,32 @@ public class RollingHillsClient implements ClientModInitializer {
                 }
             }
         } else {
+            setPlayerStepHeight(player, 0.6f);
             targetCamYOffset = 0.0f;
         }
 
         targetCamPitchOffset = cfg.enableAnimations ? slopePitch : 0.0f;
-        if (!isSliding && !isClimbing && player.getPose() == EntityPose.SWIMMING && !player.isTouchingWater() && !player.isCrawling()) {
-            player.setPose(EntityPose.STANDING);
-        }
     }
-    private void processDirtyBlocks(MinecraftClient client, RollingHillsConfig cfg) {
-        Long[] changed = DIRTY_BLOCKS.toArray(new Long[0]);
-        DIRTY_BLOCKS.clear();
-        if (changed.length == 0 || client.world == null) return;
+    private void processPendingDirtyBlocks(MinecraftClient client, RollingHillsConfig cfg) {
+        if (client.world == null) return;
+        java.util.List<Long> ready = new java.util.ArrayList<>();
+        for (Map.Entry<Long, Integer> entry : PENDING_DIRTY.entrySet()) {
+            int ticksLeft = entry.getValue() - 1;
+            if (ticksLeft <= 0) {
+                ready.add(entry.getKey());
+            } else {
+                entry.setValue(ticksLeft);
+            }
+        }
+        if (ready.isEmpty()) return;
+
+        for (long ck : ready) PENDING_DIRTY.remove(ck);
 
         int write = 0;
         for (int i = 0; i < slopeCount; i++) {
             long k = S_KEY[i];
             boolean hit = false;
-            for (long ck : changed) {
+            for (long ck : ready) {
                 if (k == ck) { hit = true; break; }
             }
             if (!hit) {
@@ -319,7 +333,7 @@ public class RollingHillsClient implements ClientModInitializer {
         }
         slopeCount = write;
 
-        for (long ck : changed) {
+        for (long ck : ready) {
             SLOPED_BLOCKS.remove(ck);
             int bx = BlockPos.unpackLongX(ck);
             int by = BlockPos.unpackLongY(ck);
@@ -365,12 +379,11 @@ public class RollingHillsClient implements ClientModInitializer {
         }
     }
 
-    // Computes seamless averaged corner height across the 4 blocks meeting at vertex (vx, vz)
     private static float getCornerHeight(World world, int vx, int baseBy, int vz, RollingHillsConfig cfg) {
         float sum = 0.0f;
         int valid = 0;
-        int maxH = baseBy;
-        int minH = baseBy;
+        int maxH = Integer.MIN_VALUE;
+        int minH = Integer.MAX_VALUE;
 
         for (int dx = -1; dx <= 0; dx++) {
             for (int dz = -1; dz <= 0; dz++) {
@@ -378,15 +391,15 @@ public class RollingHillsClient implements ClientModInitializer {
                 if (sy != Integer.MIN_VALUE) {
                     MUT_POS.set(vx + dx, sy + 1, vz + dz);
                     float snowOff = world.getBlockState(MUT_POS).isOf(Blocks.SNOW) ? 0.125f : 0.0f;
-                    sum += (sy + 1.003f + snowOff);
+                    sum += (sy + 1.002f + snowOff);
                     valid++;
                     if (sy > maxH) maxH = sy;
                     if (sy < minH) minH = sy;
                 }
             }
         }
-        // Only blend single-block elevation changes (<= 1 block step) so cliffs stay intact
-        if (valid == 0 || (maxH - minH) > 1) return baseBy + 1.003f;
+        // Only blend smooth 1-block transitions; cliffs (>1 block) stay clean without sharp spikes
+        if (valid < 2 || (maxH - minH) > 1) return baseBy + 1.002f;
         return sum / valid;
     }
 
@@ -417,69 +430,81 @@ public class RollingHillsClient implements ClientModInitializer {
             return;
         }
 
-        float baseY = by + (hasSnowLayer ? 1.128f : 1.003f);
+        float baseY = by + (hasSnowLayer ? 1.127f : 1.002f);
         float yNW = getCornerHeight(world, bx, by, bz, cfg);
         float yNE = getCornerHeight(world, bx + 1, by, bz, cfg);
         float ySW = getCornerHeight(world, bx, by, bz + 1, cfg);
         float ySE = getCornerHeight(world, bx + 1, by, bz + 1, cfg);
 
-        // Skip flat blocks that have no slope change
-        if (Math.abs(yNW - baseY) < 0.02f && Math.abs(yNE - baseY) < 0.02f && Math.abs(ySW - baseY) < 0.02f && Math.abs(ySE - baseY) < 0.02f) {
-            return;
+        // Prevent isolated single-corner spikes
+        int raisedCorners = (yNW > baseY + 0.02f ? 1 : 0) + (yNE > baseY + 0.02f ? 1 : 0)
+                          + (ySW > baseY + 0.02f ? 1 : 0) + (ySE > baseY + 0.02f ? 1 : 0);
+        if (raisedCorners == 0) return;
+        if (raisedCorners == 1) {
+            yNW = Math.min(yNW, baseY + 0.35f);
+            yNE = Math.min(yNE, baseY + 0.35f);
+            ySW = Math.min(ySW, baseY + 0.35f);
+            ySE = Math.min(ySE, baseY + 0.35f);
         }
 
         long key = BlockPos.asLong(bx, by, bz);
         SLOPED_BLOCKS.add(key);
 
-        // Exact texture & biome color matching vanilla block
         BlockState texState = hasSnowLayer ? Blocks.SNOW_BLOCK.getDefaultState() : ground;
         Sprite sprite = client.getBlockRenderManager().getModel(texState).getParticleSprite();
         float u0 = sprite.getMinU(), v0 = sprite.getMinV();
         float u1 = sprite.getMaxU(), v1 = sprite.getMaxV();
 
-        MUT_POS.set(bx, by + 1, bz);
-        int sky = world.getLightLevel(LightType.SKY, MUT_POS);
-        int blk = world.getLightLevel(LightType.BLOCK, MUT_POS);
+        // Read highest light level across block top & raised neighbors so broken/dark spots never turn black
+        int sky = 0, blk = 0;
+        for (int lx = -1; lx <= 1; lx++) {
+            for (int lz = -1; lz <= 1; lz++) {
+                MUT_POS.set(bx + lx, by + 1, bz + lz);
+                sky = Math.max(sky, world.getLightLevel(LightType.SKY, MUT_POS));
+                blk = Math.max(blk, world.getLightLevel(LightType.BLOCK, MUT_POS));
+            }
+        }
         float skyBright = client.world != null ? client.world.getSkyBrightness(1.0f) : 1.0f;
-        float light = MathHelper.clamp(Math.max((sky / 15.0f) * skyBright, blk / 15.0f), 0.18f, 1.0f);
+        // Exact Vanilla Lightmap Curve matching adjacent flat blocks
+        float rawLight = Math.max((sky / 15.0f) * skyBright, blk / 15.0f);
+        float vanillaLight = 0.05f + 0.95f * (float) Math.pow(rawLight, 0.82);
 
-        float r = light, g = light, b = light;
+        float r = vanillaLight, g = vanillaLight, b = vanillaLight;
         if (!hasSnowLayer && (ground.isOf(Blocks.GRASS_BLOCK) || ground.isOf(Blocks.MOSS_BLOCK))) {
             MUT_POS.set(bx, by, bz);
             int col = BiomeColors.getGrassColor(world, MUT_POS);
-            r = MathHelper.clamp(r * (((col >> 16) & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
-            g = MathHelper.clamp(g * (((col >> 8) & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
-            b = MathHelper.clamp(b * ((col & 0xFF) / 255.0f) * 1.04f, 0.0f, 1.0f);
+            r = MathHelper.clamp(r * (((col >> 16) & 0xFF) / 255.0f), 0.0f, 1.0f);
+            g = MathHelper.clamp(g * (((col >> 8) & 0xFF) / 255.0f), 0.0f, 1.0f);
+            b = MathHelper.clamp(b * ((col & 0xFF) / 255.0f), 0.0f, 1.0f);
         }
 
         if (cfg.slopeStyle == SlopeStyle.STEPPED_VOXEL) {
             float avgY = (yNW + yNE + ySW + ySE) * 0.25f;
             addQuad(bx, avgY, bz, bx, avgY, bz + 1, bx + 1, avgY, bz + 1, bx + 1, avgY, bz, u0, v0, u1, v1, r, g, b, key);
             if (avgY > baseY) {
-                addQuad(bx, baseY, bz, bx, avgY, bz, bx + 1, avgY, bz, bx + 1, baseY, bz, u0, v0, u1, v1, r * 0.88f, g * 0.88f, b * 0.88f, key);
-                addQuad(bx, baseY, bz + 1, bx + 1, baseY, bz + 1, bx + 1, avgY, bz + 1, bx, avgY, bz + 1, u0, v0, u1, v1, r * 0.88f, g * 0.88f, b * 0.88f, key);
-                addQuad(bx, baseY, bz, bx, baseY, bz + 1, bx, avgY, bz + 1, bx, avgY, bz, u0, v0, u1, v1, r * 0.85f, g * 0.85f, b * 0.85f, key);
-                addQuad(bx + 1, baseY, bz, bx + 1, avgY, bz, bx + 1, avgY, bz + 1, bx + 1, baseY, bz + 1, u0, v0, u1, v1, r * 0.85f, g * 0.85f, b * 0.85f, key);
+                addQuad(bx, baseY, bz, bx, avgY, bz, bx + 1, avgY, bz, bx + 1, baseY, bz, u0, v0, u1, v1, r * 0.80f, g * 0.80f, b * 0.80f, key);
+                addQuad(bx, baseY, bz + 1, bx + 1, baseY, bz + 1, bx + 1, avgY, bz + 1, bx, avgY, bz + 1, u0, v0, u1, v1, r * 0.80f, g * 0.80f, b * 0.80f, key);
+                addQuad(bx, baseY, bz, bx, baseY, bz + 1, bx, avgY, bz + 1, bx, avgY, bz, u0, v0, u1, v1, r * 0.65f, g * 0.65f, b * 0.65f, key);
+                addQuad(bx + 1, baseY, bz, bx + 1, avgY, bz, bx + 1, avgY, bz + 1, bx + 1, baseY, bz + 1, u0, v0, u1, v1, r * 0.65f, g * 0.65f, b * 0.65f, key);
             }
             return;
         }
 
-        // Continuous seamless top surface
+        // Seamless top surface matching exact vanilla top-face brightness (1.0x)
         addQuad(bx, yNW, bz, bx, ySW, bz + 1, bx + 1, ySE, bz + 1, bx + 1, yNE, bz, u0, v0, u1, v1, r, g, b, key);
 
-        // Sealed side skirts down to block top so there are ZERO gaps between blocks
-        float floorY = by + 0.99f;
-        if (yNW > floorY || yNE > floorY) {
-            addQuad(bx, floorY, bz, bx, yNW, bz, bx + 1, yNE, bz, bx + 1, floorY, bz, u0, v0, u1, v1, r * 0.90f, g * 0.90f, b * 0.90f, key);
+        // Clean flush side skirts starting strictly at baseY (zero z-fighting!)
+        if (yNW > baseY + 0.01f || yNE > baseY + 0.01f) {
+            addQuad(bx, baseY, bz, bx, yNW, bz, bx + 1, yNE, bz, bx + 1, baseY, bz, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
         }
-        if (ySW > floorY || ySE > floorY) {
-            addQuad(bx, floorY, bz + 1, bx + 1, floorY, bz + 1, bx + 1, ySE, bz + 1, bx, ySW, bz + 1, u0, v0, u1, v1, r * 0.90f, g * 0.90f, b * 0.90f, key);
+        if (ySW > baseY + 0.01f || ySE > baseY + 0.01f) {
+            addQuad(bx, baseY, bz + 1, bx + 1, baseY, bz + 1, bx + 1, ySE, bz + 1, bx, ySW, bz + 1, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
         }
-        if (yNW > floorY || ySW > floorY) {
-            addQuad(bx, floorY, bz, bx, floorY, bz + 1, bx, ySW, bz + 1, bx, yNW, bz, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
+        if (yNW > baseY + 0.01f || ySW > baseY + 0.01f) {
+            addQuad(bx, baseY, bz, bx, baseY, bz + 1, bx, ySW, bz + 1, bx, yNW, bz, u0, v0, u1, v1, r * 0.76f, g * 0.76f, b * 0.76f, key);
         }
-        if (yNE > floorY || ySE > floorY) {
-            addQuad(bx + 1, floorY, bz, bx + 1, yNE, bz, bx + 1, ySE, bz + 1, bx + 1, floorY, bz + 1, u0, v0, u1, v1, r * 0.86f, g * 0.86f, b * 0.86f, key);
+        if (yNE > baseY + 0.01f || ySE > baseY + 0.01f) {
+            addQuad(bx + 1, baseY, bz, bx + 1, yNE, bz, bx + 1, ySE, bz + 1, bx + 1, baseY, bz + 1, u0, v0, u1, v1, r * 0.76f, g * 0.76f, b * 0.76f, key);
         }
     }
 
