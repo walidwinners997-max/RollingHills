@@ -35,7 +35,7 @@ public class RollingHillsConfigScreen extends Screen {
     private final List<OptionRow> allRows = new ArrayList<>();
 
     public RollingHillsConfigScreen(Screen parent) {
-        super(Text.literal("Rolling Hills v1.0"));
+        super(Text.literal("Rolling Hills v2.0 Pro"));
         this.parent = parent;
         this.liveCfg = RollingHillsConfig.get();
         this.backupCfg = liveCfg.copy();
@@ -51,28 +51,31 @@ public class RollingHillsConfigScreen extends Screen {
 
         // Tab 0: Terrain Slopes
         addBool(0, "Enable Rolling Hills", () -> liveCfg.enabled, v -> liveCfg.enabled = v, () -> liveCfg.enabled = defCfg.enabled);
-        allRows.add(new OptionRow(0, "Slope Render Style", () -> ButtonWidget.builder(Text.literal(liveCfg.slopeStyle.name()), b -> {
+        allRows.add(new OptionRow(0, "Hill Mesh Mode", () -> ButtonWidget.builder(Text.literal(liveCfg.slopeStyle.name()), b -> {
             RollingHillsConfig.SlopeStyle[] vals = RollingHillsConfig.SlopeStyle.values();
             liveCfg.slopeStyle = vals[(liveCfg.slopeStyle.ordinal() + 1) % vals.length];
             triggerReload(); rebuildUI();
         }).build(), () -> liveCfg.slopeStyle = defCfg.slopeStyle));
         addInt(0, "View Radius", 16, 80, "m", () -> liveCfg.viewRadiusBlocks, v -> liveCfg.viewRadiusBlocks = v, () -> liveCfg.viewRadiusBlocks = defCfg.viewRadiusBlocks);
-        addBool(0, "Corner Slope Blending", () -> liveCfg.cornerBlending, v -> liveCfg.cornerBlending = v, () -> liveCfg.cornerBlending = defCfg.cornerBlending);
         addBool(0, "Grass & Dirt Hills", () -> liveCfg.includeGrassAndDirt, v -> liveCfg.includeGrassAndDirt = v, () -> liveCfg.includeGrassAndDirt = defCfg.includeGrassAndDirt);
         addBool(0, "Sand & Gravel Dunes", () -> liveCfg.includeSandAndGravel, v -> liveCfg.includeSandAndGravel = v, () -> liveCfg.includeSandAndGravel = defCfg.includeSandAndGravel);
         addBool(0, "Snow & Ice Slopes", () -> liveCfg.includeSnowAndIce, v -> liveCfg.includeSnowAndIce = v, () -> liveCfg.includeSnowAndIce = defCfg.includeSnowAndIce);
         addBool(0, "Stone & Mountain", () -> liveCfg.includeStoneAndMountain, v -> liveCfg.includeStoneAndMountain = v, () -> liveCfg.includeStoneAndMountain = defCfg.includeStoneAndMountain);
 
-        // Tab 1: Sliding Physics
+        // Tab 1: Climb & Slide Physics
+        addBool(1, "Smooth Walk-Up Hills", () -> liveCfg.smoothWalkUp, v -> liveCfg.smoothWalkUp = v, () -> liveCfg.smoothWalkUp = defCfg.smoothWalkUp);
+        addFloat(1, "Climb Speed", 0.50f, 2.00f, "x", () -> liveCfg.climbSpeed, v -> liveCfg.climbSpeed = v, () -> liveCfg.climbSpeed = defCfg.climbSpeed);
+        addBool(1, "Climb Hunger Drain", () -> liveCfg.climbHungerDrain, v -> liveCfg.climbHungerDrain = v, () -> liveCfg.climbHungerDrain = defCfg.climbHungerDrain);
         addBool(1, "Enable Slope Sliding", () -> liveCfg.enableSliding, v -> liveCfg.enableSliding = v, () -> liveCfg.enableSliding = defCfg.enableSliding);
         addBool(1, "Auto-Slide Downhill", () -> liveCfg.autoSlideSteep, v -> liveCfg.autoSlideSteep = v, () -> liveCfg.autoSlideSteep = defCfg.autoSlideSteep);
         addFloat(1, "Slide Speed", 0.40f, 2.50f, "x", () -> liveCfg.slideSpeed, v -> liveCfg.slideSpeed = v, () -> liveCfg.slideSpeed = defCfg.slideSpeed);
         addFloat(1, "Snow & Ice Boost", 1.00f, 2.50f, "x", () -> liveCfg.snowSpeedBoost, v -> liveCfg.snowSpeedBoost = v, () -> liveCfg.snowSpeedBoost = defCfg.snowSpeedBoost);
-        addBool(1, "Smooth Walk-Up Hills", () -> liveCfg.smoothWalkUp, v -> liveCfg.smoothWalkUp = v, () -> liveCfg.smoothWalkUp = defCfg.smoothWalkUp);
 
-        // Tab 2: Immersion & Effects
-        addBool(2, "Slide Dust & Snow", () -> liveCfg.enableSlideParticles, v -> liveCfg.enableSlideParticles = v, () -> liveCfg.enableSlideParticles = defCfg.enableSlideParticles);
-        addFloat(2, "Particle Density", 0.20f, 2.50f, "x", () -> liveCfg.particleAmount, v -> liveCfg.particleAmount = v, () -> liveCfg.particleAmount = defCfg.particleAmount);
+        // Tab 2: Animations & Immersion
+        addBool(2, "Climb & Slide Animations", () -> liveCfg.enableAnimations, v -> liveCfg.enableAnimations = v, () -> liveCfg.enableAnimations = defCfg.enableAnimations);
+        addFloat(2, "Animation Intensity", 0.25f, 2.00f, "x", () -> liveCfg.animationIntensity, v -> liveCfg.animationIntensity = v, () -> liveCfg.animationIntensity = defCfg.animationIntensity);
+        addBool(2, "Footstep Dust & Prints", () -> liveCfg.enableFootprints, v -> liveCfg.enableFootprints = v, () -> liveCfg.enableFootprints = defCfg.enableFootprints);
+        addBool(2, "Slide Snow & Dust", () -> liveCfg.enableSlideParticles, v -> liveCfg.enableSlideParticles = v, () -> liveCfg.enableSlideParticles = defCfg.enableSlideParticles);
         addFloat(2, "Slide Sound Volume", 0.00f, 1.00f, "%", () -> liveCfg.slideSoundVolume, v -> liveCfg.slideSoundVolume = v, () -> liveCfg.slideSoundVolume = defCfg.slideSoundVolume);
     }
 
@@ -104,7 +107,7 @@ public class RollingHillsConfigScreen extends Screen {
         this.clearChildren();
         int pad = 16;
         int fullW = this.width - pad * 2;
-        String[] tabs = {"1. Terrain Slopes", "2. Sliding Physics", "3. Snow & Sound"};
+        String[] tabs = {"1. Terrain Slopes", "2. Climb & Slide", "3. Animations & FX"};
         int tabW = (fullW - 8) / 3;
 
         for (int t = 0; t != 3; t++) {
